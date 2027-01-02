@@ -9838,7 +9838,10 @@ impl ScriptRuntime {
                 let slot = args.first().copied().unwrap_or(0);
                 ExtCallOutcome::Value(self.se_volume_percent.get(&slot).copied().unwrap_or(100))
             }
-            6 => self.ext_audio_stop(5, PalSoundGroup::GROUP4, audio),
+            6 => {
+                let args = self.pop_ext_args(1);
+                self.release_audio(5, PalSoundGroup::GROUP4, args.first().copied().unwrap_or(-1), audio)
+            }
             7 => self.ext_se_wait(audio),
             14 => self.ext_se_mute(audio),
             _ => ExtCallOutcome::Skip,
@@ -13921,22 +13924,18 @@ impl ScriptRuntime {
         resource_manager: Option<&mut ResourceManager>,
         audio: Option<&mut AudioSystem>,
     ) -> ExtCallOutcome {
+        // In pop order: se_load(name, slot, group), se_play(slot, flags, fade_ms)
+        // and se_play_ex(slot, name, flags, fade_ms, group). Flag 1 is a loop.
         if index == 0 {
-            let arity = if assets.extended_softpal { 3 } else { 2 };
-            let args = self.pop_ext_args(arity);
-            if args.len() < arity {
+            let args = self.pop_ext_args(3);
+            if args.len() < 3 {
                 return ExtCallOutcome::Block;
             }
-            let (slot, name_value) = if assets.extended_softpal {
-                (args[1], args[0])
-            } else {
-                (args[0], args[1])
-            };
             return self.audio_load_and_play(
                 5,
-                slot,
+                args[1],
                 PalSoundGroup::GROUP4,
-                name_value,
+                args[0],
                 0,
                 100,
                 false,
@@ -13948,14 +13947,14 @@ impl ScriptRuntime {
                 0,
             );
         }
-        if index == 1 && assets.extended_softpal {
+        if index == 1 {
             let args = self.pop_ext_args(3);
             if args.len() < 3 {
                 return ExtCallOutcome::Block;
             }
             let slot = args[0];
             if let (Some(audio), Some(handle)) = (audio, self.game_audio.get(&(5, slot)).copied()) {
-                let _ = audio.play(handle, args[2] != 0);
+                let _ = audio.play(handle, args[1] & 1 != 0);
             }
             return ExtCallOutcome::Value(1);
         }
@@ -13973,8 +13972,8 @@ impl ScriptRuntime {
             slot,
             PalSoundGroup::GROUP4,
             args[1],
-            args[3],
-            args[4],
+            args[2],
+            100,
             true,
             None,
             assets,
@@ -14223,6 +14222,17 @@ impl ScriptRuntime {
         let args = self.pop_ext_args(2);
         let slot = args.first().copied().unwrap_or(-1);
         log::debug!("[trace-audio] stop category={category} slot={slot}");
+        self.release_audio(category, group, slot, audio)
+    }
+
+    /// Release one slot of a sound category, or all of them (-1).
+    fn release_audio(
+        &mut self,
+        category: u16,
+        group: PalSoundGroup,
+        slot: i32,
+        audio: Option<&mut AudioSystem>,
+    ) -> ExtCallOutcome {
         let Some(audio) = audio else {
             return ExtCallOutcome::Value(1);
         };
@@ -19403,6 +19413,57 @@ mod tests {
         runtime.ext_audio_stop(13, PalSoundGroup::GROUP1, Some(&mut audio));
         assert!(runtime.game_audio.is_empty());
         assert_eq!(audio.loaded_channel_count(PalSoundGroup::GROUP1), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sound_effect_calls_take_the_values_that_the_scripts_push() {
+        let (assets, points) = empty_core_assets(false);
+        let mut runtime = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
+        for (index, pushed) in [
+            (0, &[1, 0, 2059][..]),
+            (1, &[0, 0, 0]),
+            (2, &[1, 0, 0, 2059, -1]),
+            (3, &[0, -1]),
+            (6, &[0]),
+        ] {
+            runtime.stack = [&[991], pushed].concat();
+            runtime.dispatch_extcall(5, index, &[], &assets, &points, None, None, None, None, None);
+            assert_eq!(runtime.stack, [991], "5:{index}");
+        }
+    }
+
+    #[test]
+    fn a_sound_effect_has_the_full_channel_volume_in_every_group() {
+        let root = std::env::temp_dir().join(format!("sena_se_volume_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(b"\x02\0\x10\0data\x04\0\0\0\0\0\0\0");
+        std::fs::write(root.join("bell.wav"), &wav).unwrap();
+        let mut resources = ResourceManager::new(&root, Nls::ShiftJis);
+        let mut audio = AudioSystem::new(AudioConfig { enabled: false }).unwrap();
+        let (assets, points) = empty_core_assets(false);
+        let mut runtime = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
+        let name = runtime.store_dynamic_string("bell".into());
+        for (slot, group) in [(0, 0), (1, 1)] {
+            runtime.stack = vec![group, 0, 1, name, slot];
+            runtime.dispatch_extcall(
+                5,
+                2,
+                &[],
+                &assets,
+                &points,
+                Some(&mut resources),
+                None,
+                None,
+                Some(&mut audio),
+                None,
+            );
+            let handle = runtime.game_audio[&(5, slot)];
+            assert_eq!(audio.channel_volume(handle).unwrap().raw(), 10000);
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
