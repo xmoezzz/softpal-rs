@@ -84,6 +84,8 @@ mod history_icons;
 mod ui_snapshot;
 mod host_checkpoint;
 mod history_navigation;
+#[cfg(all(test, feature = "host-storage"))]
+mod mounted_save_tests;
 use buttons::{ButtonSounds, PendingButtonReaction};
 mod tips;
 use tips::{SavedTipsState, TipsState};
@@ -6319,8 +6321,14 @@ impl ScriptRuntime {
                 ExtCallOutcome::Value(1)
             }
             55 => {
-                self.pop_ext_args(1);
-                ExtCallOutcome::Value(self.font_state.color().0 as i32)
+                // The reference get_font_color (0x437fc0) tests the full selector for zero.
+                let args = self.pop_ext_args(1);
+                let (foreground, effect) = self.font_state.color();
+                match args.first() {
+                    Some(0) => ExtCallOutcome::Value(foreground as i32),
+                    Some(_) => ExtCallOutcome::Value(effect as i32),
+                    None => ExtCallOutcome::Block,
+                }
             }
             _ => ExtCallOutcome::Skip,
         }
