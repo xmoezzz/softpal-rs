@@ -1049,6 +1049,39 @@ fn temp_mem_bank_operand_grows_for_large_argument_base() {
 }
 
 #[test]
+fn temp_mem_bank_operand_keeps_far_entries_sparse() {
+    let entry_pc = 12u32;
+    let mut body = Vec::new();
+    for (base, value) in [(200_000_000, 77), (100_000_000, 78)] {
+        body.extend_from_slice(&opcode(1)); // mov arg_base, base
+        body.extend_from_slice(&word(arg_base()));
+        body.extend_from_slice(&word(imm(base)));
+        body.extend_from_slice(&opcode(1)); // mov mem_temp[var[3]+base+130], value
+        body.extend_from_slice(&word(temp_mem(130, 3)));
+        body.extend_from_slice(&word(imm(value)));
+    }
+    body.extend_from_slice(&opcode(1)); // mov var[0], mem_temp[var[3]+100_000_130]
+    body.extend_from_slice(&word(var(0)));
+    body.extend_from_slice(&word(temp_mem(130, 3)));
+    body.extend_from_slice(&opcode(1)); // mov arg_base, 200_000_000
+    body.extend_from_slice(&word(arg_base()));
+    body.extend_from_slice(&word(imm(200_000_000)));
+    body.extend_from_slice(&opcode(1)); // mov var[1], mem_temp[var[3]+200_000_130]
+    body.extend_from_slice(&word(var(1)));
+    body.extend_from_slice(&word(temp_mem(130, 3)));
+    body.extend_from_slice(&opcode(1)); // mov var[2], mem_temp[var[3]+200_000_131]
+    body.extend_from_slice(&word(var(2)));
+    body.extend_from_slice(&word(temp_mem(131, 3)));
+    body.extend_from_slice(&opcode(21)); // halt
+
+    let assets = assets_with_script(entry_pc, body);
+    let config = ScriptRuntimeConfig::default();
+    let mut runtime = ScriptRuntime::boot(entry_pc, config.clone());
+    run_to_stop(&mut runtime, &assets, &config);
+    assert_eq!(runtime.vars()[..3], [78, 77, 0]);
+}
+
+#[test]
 fn complex_action_pal_extcalls_are_stack_safe() {
     let entry_pc = 12u32;
     let mut body = Vec::new();

@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -93,6 +93,9 @@ const DEFAULT_VAR_COUNT: usize = 0x10000;
 const DEFAULT_STACK_LIMIT: usize = 0x10000;
 /// Size of user_mem, system_mem, and temp_mem arrays (matches original engine).
 const DEFAULT_MEM_SIZE: usize = 0x10000;
+/// The flat work bank grows up to this many words. Entries behind it are sparse:
+/// one write at a large index would otherwise allocate gigabytes.
+const TEMP_MEM_FLAT_MAX: usize = 0x40_0000;
 /// Maximum per-frame events recorded for PAL_DEBUG dump.
 const MAX_FRAME_EVENTS: usize = 64;
 
@@ -390,6 +393,8 @@ pub struct ScriptRuntime {
     system_mem: Vec<i32>,
     /// temp_mem: kind 0x5 indirect — temp_mem[(bank+argument_base)*bank_nonzero + vars[lo]].
     temp_mem: Vec<i32>,
+    /// Entries of temp_mem at TEMP_MEM_FLAT_MAX and above.
+    temp_far: HashMap<usize, i32>,
     /// mem_dat_words: writable shadow of Mem.dat as i32 words (for MemDatDirect writes).
     mem_dat_words: Vec<i32>,
     /// Portable model for Game.exe category 9 memory_stack_push/pop. Native
@@ -658,6 +663,7 @@ struct ParsedFileTable {
 #[derive(Clone, Debug)]
 struct ScriptMemorySnapshot {
     temp_mem: Vec<i32>,
+    temp_far: HashMap<usize, i32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1479,6 +1485,7 @@ impl ScriptRuntime {
             user_mem: vec![0; DEFAULT_MEM_SIZE],
             system_mem: vec![0; DEFAULT_MEM_SIZE],
             temp_mem: vec![0; DEFAULT_MEM_SIZE],
+            temp_far: HashMap::new(),
             mem_dat_words: Vec::new(),
             memory_state_stack: Vec::new(),
             list_point_stack: Vec::new(),
@@ -4754,12 +4761,15 @@ impl ScriptRuntime {
             OperandKind::TempMemoryViaVar => {
                 let bank = operand.bank as i32;
                 let base = if bank != 0 {
-                    bank + self.argument_base
+                    bank.wrapping_add(self.argument_base)
                 } else {
                     0
                 };
                 let var_val = self.read_var(operand.lo as usize)?;
                 let signed_idx = base.wrapping_add(var_val);
+                if signed_idx >= 0 && signed_idx as usize >= TEMP_MEM_FLAT_MAX {
+                    return Ok(self.temp_far.get(&(signed_idx as usize)).copied().unwrap_or(0));
+                }
                 if signed_idx < 0 || signed_idx as usize >= self.temp_mem.len() {
                     log::debug!(
                         "TempMemoryViaVar read out of range: idx={} bank={} var={}",
@@ -4823,7 +4833,7 @@ impl ScriptRuntime {
             OperandKind::TempMemoryViaVar => {
                 let bank = operand.bank as i32;
                 let base = if bank != 0 {
-                    bank + self.argument_base
+                    bank.wrapping_add(self.argument_base)
                 } else {
                     0
                 };
@@ -4835,14 +4845,7 @@ impl ScriptRuntime {
                     );
                     return Ok(());
                 }
-                let idx = signed_idx as usize;
-                // The native work bank is one flat region; large argument_base
-                // frames legitimately address past the default size.  Grow like
-                // write_temp_mem_absolute instead of dropping the write.
-                if idx >= self.temp_mem.len() {
-                    self.temp_mem.resize(idx + 1, 0);
-                }
-                self.temp_mem[idx] = value;
+                self.write_temp_mem_absolute(signed_idx, value);
                 Ok(())
             }
             // kind 0x6: MemDatDirect — write to the writable shadow copy.
@@ -5137,11 +5140,7 @@ impl ScriptRuntime {
                     }.unwrap_or(0) >> 20;
                     // Native shifts the complete 64-bit value before writing
                     // its high word, even for memory-load selector zero.
-                    if args[1] >= 0 {
-                        if let Some(slot) = self.temp_mem.get_mut(args[1] as usize) {
-                            *slot = (value >> 32) as i32;
-                        }
-                    }
+                    self.write_temp_mem_absolute(args[1], (value >> 32) as i32);
                     return ExtCallOutcome::Value(value as i32);
                 }
                 (18, 99) => {
@@ -5945,6 +5944,7 @@ impl ScriptRuntime {
                 if self.memory_state_stack.len() < 32 {
                     self.memory_state_stack.push(ScriptMemorySnapshot {
                         temp_mem: self.temp_mem.clone(),
+                        temp_far: self.temp_far.clone(),
                     });
                 } else {
                     log::warn!("[trace-system] memory_stack_push overflow");
@@ -5957,6 +5957,7 @@ impl ScriptRuntime {
                 self.pop_ext_args(0);
                 if let Some(snapshot) = self.memory_state_stack.pop() {
                     self.temp_mem = snapshot.temp_mem;
+                    self.temp_far = snapshot.temp_far;
                 } else {
                     log::warn!("[trace-system] memory_stack_pop underflow");
                 }
@@ -6099,6 +6100,7 @@ impl ScriptRuntime {
                 // VM scratch/memory-bank range and consumes no VM stack args.
                 self.pop_ext_args(0);
                 self.temp_mem.fill(0);
+                self.temp_far.clear();
                 ExtCallOutcome::Value(1)
             }
             16 => {
@@ -13070,6 +13072,7 @@ impl ScriptRuntime {
             self.temp_mem.truncate(DEFAULT_MEM_SIZE);
             self.temp_mem.shrink_to_fit();
         }
+        self.temp_far.clear();
         if let Some(sprites) = sprites {
             self.capture_thumbnail(sprites);
         }
@@ -13299,6 +13302,7 @@ impl ScriptRuntime {
         install_i32_words(&mut self.user_mem, &snapshot.user_mem, DEFAULT_MEM_SIZE);
         install_i32_words(&mut self.system_mem, &snapshot.system_mem, DEFAULT_MEM_SIZE);
         install_i32_words(&mut self.temp_mem, &snapshot.temp_mem, DEFAULT_MEM_SIZE);
+        self.temp_far.clear();
         self.mem_dat_words = snapshot.mem_dat_words;
         self.history_state.records = snapshot.history_records;
         self.history_state.texts = snapshot.history_texts;
@@ -15607,13 +15611,7 @@ impl ScriptRuntime {
     }
 
     fn write_temp_mem_relative(&mut self, offset: i32, value: i32) {
-        let index = self.argument_base.wrapping_add(offset);
-        if index < 0 {
-            return;
-        }
-        if let Some(slot) = self.temp_mem.get_mut(index as usize) {
-            *slot = value;
-        }
+        self.write_temp_mem_absolute(self.argument_base.wrapping_add(offset), value);
     }
 
     fn write_temp_mem_absolute(&mut self, offset: i32, value: i32) {
@@ -15621,6 +15619,10 @@ impl ScriptRuntime {
             return;
         }
         let index = offset as usize;
+        if index >= TEMP_MEM_FLAT_MAX {
+            self.temp_far.insert(index, value);
+            return;
+        }
         if index >= self.temp_mem.len() {
             self.temp_mem.resize(index + 1, 0);
         }
