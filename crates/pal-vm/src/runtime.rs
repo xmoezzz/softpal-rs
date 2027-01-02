@@ -84,6 +84,8 @@ mod history_icons;
 mod ui_snapshot;
 mod host_checkpoint;
 mod history_navigation;
+#[cfg(all(test, feature = "host-storage"))]
+mod mounted_save_tests;
 use buttons::{ButtonSounds, PendingButtonReaction};
 mod tips;
 use tips::{SavedTipsState, TipsState};

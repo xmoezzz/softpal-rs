@@ -167,5 +167,5 @@ impl ScriptRuntime {
 }
 
 fn history_directory(root: &Path) -> PathBuf {
-    root.join("save").join("sena_rs").join("history")
+    portable_save_dir(root).join("history")
 }

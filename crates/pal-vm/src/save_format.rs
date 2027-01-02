@@ -119,7 +119,8 @@ pub fn original_save_filename(slot: i32) -> String {
 }
 
 pub fn original_save_path(root: &Path, slot: i32) -> PathBuf {
-    root.join("save").join(original_save_filename(slot))
+    // A mounted game's resource root is temporary. Use the same directory as the reader.
+    pal_asset::vfs::save_directory(root).join(original_save_filename(slot))
 }
 
 pub fn encode_original_save(prefix: &OriginalSavePrefix, snapshot: &[u8]) -> Vec<u8> {
