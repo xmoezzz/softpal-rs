@@ -344,6 +344,8 @@ mod tests {
 #[derive(Debug, Default)]
 pub(super) struct BgvState {
     lanes: [BgvLane; 8],
+    pub(super) auto_volume_names: [Option<String>; 8],
+    pub(super) enabled: [Option<bool>; 8],
     restored: Option<Vec<SavedBgvTrack>>,
 }
 
@@ -489,6 +491,9 @@ impl ScriptRuntime {
         };
         if !(0..8).contains(&slot) {
             return ExtCallOutcome::Value(0);
+        }
+        if self.bgv_state.enabled[slot as usize] == Some(false) {
+            return ExtCallOutcome::Value(slot);
         }
         let Some(audio) = audio else {
             return ExtCallOutcome::Value(slot);

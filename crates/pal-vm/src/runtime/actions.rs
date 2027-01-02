@@ -103,7 +103,18 @@ impl ScriptRuntime {
         index: u16,
         mut sprites: Option<&mut SpriteSystem>,
     ) -> ExtCallOutcome {
-        if let Some((kind, arity)) = entry_kind(index) {
+        let entry = entry_kind(index);
+        // Later entry wrappers inline the line pop and call the shared pop
+        // helper for each payload word. Their animation curves are unresolved.
+        let arity = match index {
+            31 => Some(8),
+            32 | 47 => Some(6),
+            35 | 37 | 44 => Some(5),
+            40 => Some(4),
+            43 => Some(7),
+            _ => entry.map(|(_, arity)| arity),
+        };
+        if let Some(arity) = arity {
             // Native checks the line and capacity before consuming the tail.
             let Some(line_id) = self.pop_ext_args(1).first().copied() else {
                 return ExtCallOutcome::Block;
@@ -126,6 +137,7 @@ impl ScriptRuntime {
             if args.len() != arity - 1 {
                 return ExtCallOutcome::Block;
             }
+            let Some((kind, _)) = entry else { return ExtCallOutcome::Value(1) };
             let duration = args.pop().unwrap() as u32;
             if kind == 15 && self.action_state.extended {
                 for value in &mut args[1..4] {
@@ -824,6 +836,18 @@ mod tests {
             call(&mut vm, &mut sprites, 24, &[]),
             ExtCallOutcome::Value(1)
         ));
+    }
+
+    #[test]
+    fn later_action_payloads_follow_line_validation() {
+        let (mut vm, mut sprites, _) = fixture();
+        vm.stack.push(12345);
+        for (index, count) in [(31, 8), (32, 6), (35, 5), (37, 5), (40, 4), (43, 7), (44, 5), (47, 6)] {
+            call(&mut vm, &mut sprites, index, &vec![0; count]);
+            assert_eq!(vm.stack, [12345], "valid line {index}");
+            call(&mut vm, &mut sprites, index, &[-1]);
+            assert_eq!(vm.stack, [12345], "invalid line {index}");
+        }
     }
 
     #[test]

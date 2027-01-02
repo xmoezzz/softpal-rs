@@ -1466,20 +1466,39 @@ impl SpriteSystem {
         // entries are drawn later.  The SYSTEM menu depends on this because it
         // creates SYS_BASE at z=0 over the older TITLE_BASE at z=0.
         nodes.sort_by_key(|node| (node.priority, node.id.0));
-        nodes
-            .into_iter()
-            .filter_map(|node| {
-                self.sprites.get(&node.sprite).and_then(|sprite| {
-                    let mut command = sprite.draw_command(self)?;
-                    if sprite.action_lanes.position[2] == 0.0 {
-                        if let DrawCommand::Sprite(ref mut draw) = command {
-                            draw.priority = node.priority;
-                        }
-                    }
-                    Some(command)
-                })
-            })
-            .collect()
+        let mut commands = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let Some(sprite) = self.get(node.sprite) else { continue };
+            let Some(mut command) = sprite.draw_command(self) else { continue };
+            if let DrawCommand::Sprite(draw) = &mut command {
+                if sprite.action_lanes.position[2] == 0.0 {
+                    draw.priority = node.priority;
+                }
+            }
+            commands.push(command);
+            let base = commands.len() - 1;
+            for &(source, [x, y, w, h, sx, sy]) in sprite.blits.values() {
+                let Some(surface) = self.get(source).and_then(|s| self.surface(s.surface)) else { continue };
+                let DrawCommand::Sprite(mut draw) = commands[base].clone() else { continue };
+                let (tw, th) = (surface.width(), surface.height());
+                let (cw, ch) = (sprite.cell_size.width as i32, sprite.cell_size.height as i32);
+                let left = 0.max(x.saturating_neg()).max(sx.saturating_neg());
+                let top = 0.max(y.saturating_neg()).max(sy.saturating_neg());
+                let right = w.min(cw.saturating_sub(x)).min((tw as i32).saturating_sub(sx));
+                let bottom = h.min(ch.saturating_sub(y)).min((th as i32).saturating_sub(sy));
+                if right <= left || bottom <= top { continue }
+                let (dx, dy) = (draw.dst.w / cw as f32, draw.dst.h / ch as f32);
+                draw.dst = RectF::new(draw.dst.x + (x + left) as f32 * dx,
+                    draw.dst.y + (y + top) as f32 * dy, (right - left) as f32 * dx, (bottom - top) as f32 * dy);
+                draw.texture_id = surface.texture_id;
+                draw.texture_size = [tw, th];
+                draw.source_rect = [sx + left, sy + top, sx + right, sy + bottom];
+                draw.src = RectF::new((sx + left) as f32 / tw as f32, (sy + top) as f32 / th as f32,
+                    (right - left) as f32 / tw as f32, (bottom - top) as f32 / th as f32);
+                commands.push(DrawCommand::Sprite(draw));
+            }
+        }
+        commands
     }
 
     pub fn render_nodes(&self) -> impl Iterator<Item = &RenderNode> {
@@ -1836,6 +1855,7 @@ impl SpriteDesc {
 
 #[derive(Clone, Debug)]
 pub struct PalSprite {
+    pub(crate) blits: std::collections::BTreeMap<i32, (SpriteHandle, [i32; 6])>,
     registered_cell_indices: bool,
     pub handle: SpriteHandle,
     pub kind: SpriteKind,
@@ -1933,6 +1953,7 @@ impl PalSprite {
             .unwrap_or_else(|| PalRect::new(0, 0, cell_size.width as i32, cell_size.height as i32));
         Self {
             handle,
+            blits: Default::default(),
             registered_cell_indices: false,
             kind: desc.kind,
             surface: SpriteSurfaceId(desc.texture_id.0),
