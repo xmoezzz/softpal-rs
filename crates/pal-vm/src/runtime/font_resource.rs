@@ -168,4 +168,29 @@ mod tests {
         assert_eq!([first, second], [0x8076_5432, 0x0012_3456]);
         assert!(vm.stack.is_empty());
     }
+
+    #[test]
+    fn get_font_color_consumes_only_the_selector_and_returns_both_inks() {
+        let mut vm = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
+        let ink = 0x80ff_ffff_u32 as i32;
+        let edge = 0x7f12_3456;
+        vm.stack.push(42);
+        vm.stack.extend([edge, ink]);
+        vm.dispatch_font_system_stub(19, None);
+        for _ in 0..64 {
+            for (selector, expected) in [(0, ink), (1, edge), (2, edge), (-1, edge)] {
+                vm.stack.push(selector);
+                assert!(matches!(
+                    vm.dispatch_font_system_stub(55, None),
+                    ExtCallOutcome::Value(value) if value == expected
+                ));
+                assert_eq!(vm.stack, [42]);
+            }
+        }
+        vm.stack.clear();
+        assert!(matches!(
+            vm.dispatch_font_system_stub(55, None),
+            ExtCallOutcome::Block
+        ));
+    }
 }
