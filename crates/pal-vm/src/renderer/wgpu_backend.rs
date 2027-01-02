@@ -773,7 +773,13 @@ impl WgpuBackend {
         encoder: &mut wgpu::CommandEncoder,
     ) -> anyhow::Result<()> {
         let resolved = crate::scene::resolve_raster_stage(scene);
-        let scene = resolved.as_ref();
+        let max_side = self.device.limits().max_texture_dimension_2d;
+        let fallback = resolved.textures.iter()
+            .any(|t| t.width > max_side || t.height > max_side)
+            .then(|| software_frame_tiles(&resolved, max_side));
+        // Tile IDs are local to one frame. Keep them out of the sprite cache.
+        let cached = fallback.as_ref().map(|_| std::mem::take(&mut self.textures));
+        let scene = fallback.as_ref().unwrap_or(&resolved);
         self.sync_textures(scene);
         let scale = [
             size[0] as f32 / scene.logical_width.max(1) as f32,
@@ -904,6 +910,9 @@ impl WgpuBackend {
                 pass.set_bind_group(0, bind_group, &[]);
                 pass.draw(span.first_vertex..span.first_vertex + 6, 0..1);
             }
+        }
+        if let Some(cached) = cached {
+            self.textures = cached;
         }
         Ok(())
     }
@@ -1043,6 +1052,39 @@ impl WgpuBackend {
             }
         }
     }
+}
+
+/// A sprite sheet may exceed the device limit even if only a small part
+/// is visible. Composite at game resolution and upload the visible frame
+/// as a single texture unless the frame itself needs tiling.
+fn software_frame_tiles(scene: &FrameScene, max_side: u32) -> FrameScene {
+    let (width, height) = (scene.logical_width.max(1), scene.logical_height.max(1));
+    let mut pixels = crate::scene::rasterize_scene_rgba(scene);
+    let mut frame = FrameScene::boot().with_logical_size(width, height);
+    for y in (0..height).step_by(max_side as usize) {
+        let h = (height - y).min(max_side);
+        for x in (0..width).step_by(max_side as usize) {
+            let w = (width - x).min(max_side);
+            let tile = if w == width && h == height {
+                std::mem::take(&mut pixels)
+            } else {
+                let mut tile = Vec::with_capacity(w as usize * h as usize * 4);
+                for row in y..y + h {
+                    let start = (row as usize * width as usize + x as usize) * 4;
+                    tile.extend_from_slice(&pixels[start..start + w as usize * 4]);
+                }
+                tile
+            };
+            let id = SceneTextureId(frame.textures.len() as u64);
+            let texture = SceneTexture::rgba8(id, 1, w, h, tile);
+            let mut draw = SpriteDraw::full_frame(&texture, w, h);
+            draw.dst.x = x as f32;
+            draw.dst.y = y as f32;
+            frame.textures.push(texture);
+            frame.commands.push(DrawCommand::Sprite(draw));
+        }
+    }
+    frame
 }
 
 fn push_quad_vertices(

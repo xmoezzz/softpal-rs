@@ -10190,13 +10190,25 @@ impl ScriptRuntime {
         let args = self.pop_ext_args(6);
         let &[slot, name, x, y, width, height] = args.as_slice() else { return ExtCallOutcome::Block };
         let Some(sprites) = sprites else { return ExtCallOutcome::Value(0) };
-        let Some(size) = width.checked_mul(height).filter(|&size| {
-            width > 0 && height > 0 && size <= 4096 * 4096
-        }) else { return ExtCallOutcome::Value(0) };
+        if width <= 0 || height <= 0 {
+            return ExtCallOutcome::Value(0);
+        }
+        let Some(bytes) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return ExtCallOutcome::Value(0);
+        };
+        let mut rgba = Vec::new();
+        if let Err(err) = rgba.try_reserve_exact(bytes) {
+            log::warn!("sp_create slot={slot} could not allocate {width}x{height}: {err}");
+            return ExtCallOutcome::Value(0);
+        }
+        rgba.resize(bytes, 0);
         let name = self.resolve_resource_string(name, assets, nls)
             .filter(|name| !name.is_empty()).unwrap_or_else(|| format!("sp_create:{slot}"));
         let Some(handle) = sprites.create_rgba_sprite(
-            width as u32, height as u32, vec![0; size as usize * 4], PalVec3::new(x, y, 0),
+            width as u32, height as u32, rgba, PalVec3::new(x, y, 0),
             game_sprite_priority(slot, self.sprite_priority_cursor), name,
         ) else { return ExtCallOutcome::Value(0) };
         if let Some(old) = self.game_sprites.insert(slot, handle) {
@@ -12483,13 +12495,29 @@ impl ScriptRuntime {
     fn ext_sp_bitblt(&mut self, sprites: Option<&mut SpriteSystem>) -> ExtCallOutcome {
         let args = self.pop_ext_args(9);
         let &[dst, x, y, w, h, src, sx, sy, layer] = args.as_slice() else { return ExtCallOutcome::Block };
-        let Some(target) = sprites.and_then(|system| system.get_mut(*self.game_sprites.get(&dst)?))
-            else { return ExtCallOutcome::Value(0) };
-        if !(0..=8).contains(&layer) { return ExtCallOutcome::Value(0) }
-        if let Some(&source) = self.game_sprites.get(&src) {
-            target.blits.insert(layer, (source, [x, y, w, h, sx, sy]));
-        } else {
-            target.blits.remove(&layer);
+        let (Some(sprites), Some(&dst)) = (sprites, self.game_sprites.get(&dst)) else {
+            return ExtCallOutcome::Value(0);
+        };
+        let Some(target) = sprites.get_mut(dst) else { return ExtCallOutcome::Value(0) };
+        let source = self.game_sprites.get(&src).copied();
+        // Koikake accepts -1..=8 (0x41C0B5) and blits immediately (0x41C1D9).
+        // Only slots 0..=7 participate in the redraw loop (0x41E566).
+        match layer {
+            0..=7 => {
+                if let Some(source) = source {
+                    target.blits.insert(layer, (source, [x, y, w, h, sx, sy]));
+                } else {
+                    target.blits.remove(&layer);
+                }
+            }
+            -1 | 8 => {
+                if let Some(source) = source {
+                    sprites.copy_sprite_to_sprite_rgb(
+                        dst, x, y, source, sx, sy, w.max(0) as u32, h.max(0) as u32,
+                    );
+                }
+            }
+            _ => return ExtCallOutcome::Value(0),
         }
         ExtCallOutcome::Value(1)
     }
@@ -20481,12 +20509,18 @@ mod tests {
     fn bitblt_follows_canvas_and_drops_released_source() {
         let mut vm = ScriptRuntime::boot(12, ScriptRuntimeConfig::default());
         let mut sprites = SpriteSystem::new();
-        for slot in [1, 2] {
-            let handle = sprites.create_rgba_sprite(8, 8, vec![0; 256], PalVec3::default(), 0, "test").unwrap();
+        for (slot, fill) in [(1, 0), (2, 255)] {
+            let handle = sprites.create_rgba_sprite(8, 8, vec![fill; 256], PalVec3::default(), 0, "test").unwrap();
             vm.game_sprites.insert(slot, handle);
         }
-        vm.stack.extend([8, 2, 1, 2, 3, 4, 0, 1, 1]);
-        vm.ext_sp_bitblt(Some(&mut sprites));
+        let canvas = sprites.get(vm.game_sprites[&1]).unwrap().surface;
+        for (layer, x, expected) in [(-1, 0, 1), (8, 1, 1), (-2, 2, 0), (9, 3, 0)] {
+            vm.stack.extend([layer, 0, 0, 2, 1, 1, 0, x, 1]);
+            assert_eq!(vm.ext_sp_bitblt(Some(&mut sprites)), ExtCallOutcome::Value(expected));
+        }
+        assert_eq!(sprites.commands().len(), 2);
+        vm.stack.extend([7, 2, 1, 2, 3, 4, 0, 1, 1]);
+        assert_eq!(vm.ext_sp_bitblt(Some(&mut sprites)), ExtCallOutcome::Value(1));
         sprites.set_pos(vm.game_sprites[&1], 10, 20, 0);
         let commands = sprites.commands();
         assert_eq!(commands.len(), 3);
@@ -20495,6 +20529,9 @@ mod tests {
         assert_eq!((draw.dst.x, draw.dst.y), (11.0, 20.0));
         sprites.release(vm.game_sprites[&2]);
         assert_eq!(sprites.commands().len(), 1);
+        let pixels = &sprites.surface(canvas).unwrap().pixels;
+        assert_eq!(&pixels[..8], &[255; 8]);
+        assert_eq!(&pixels[8..16], &[0; 8]);
     }
 
     #[test]
