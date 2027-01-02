@@ -4761,7 +4761,7 @@ impl ScriptRuntime {
             OperandKind::TempMemoryViaVar => {
                 let bank = operand.bank as i32;
                 let base = if bank != 0 {
-                    bank + self.argument_base
+                    bank.wrapping_add(self.argument_base)
                 } else {
                     0
                 };
@@ -4833,7 +4833,7 @@ impl ScriptRuntime {
             OperandKind::TempMemoryViaVar => {
                 let bank = operand.bank as i32;
                 let base = if bank != 0 {
-                    bank + self.argument_base
+                    bank.wrapping_add(self.argument_base)
                 } else {
                     0
                 };
@@ -4845,18 +4845,7 @@ impl ScriptRuntime {
                     );
                     return Ok(());
                 }
-                let idx = signed_idx as usize;
-                // The native work bank is one flat region; large argument_base
-                // frames legitimately address past the default size.  Grow like
-                // write_temp_mem_absolute instead of dropping the write.
-                if idx >= TEMP_MEM_FLAT_MAX {
-                    self.temp_far.insert(idx, value);
-                    return Ok(());
-                }
-                if idx >= self.temp_mem.len() {
-                    self.temp_mem.resize(idx + 1, 0);
-                }
-                self.temp_mem[idx] = value;
+                self.write_temp_mem_absolute(signed_idx, value);
                 Ok(())
             }
             // kind 0x6: MemDatDirect — write to the writable shadow copy.
@@ -5151,11 +5140,7 @@ impl ScriptRuntime {
                     }.unwrap_or(0) >> 20;
                     // Native shifts the complete 64-bit value before writing
                     // its high word, even for memory-load selector zero.
-                    if args[1] >= 0 {
-                        if let Some(slot) = self.temp_mem.get_mut(args[1] as usize) {
-                            *slot = (value >> 32) as i32;
-                        }
-                    }
+                    self.write_temp_mem_absolute(args[1], (value >> 32) as i32);
                     return ExtCallOutcome::Value(value as i32);
                 }
                 (18, 99) => {
@@ -15626,13 +15611,7 @@ impl ScriptRuntime {
     }
 
     fn write_temp_mem_relative(&mut self, offset: i32, value: i32) {
-        let index = self.argument_base.wrapping_add(offset);
-        if index < 0 {
-            return;
-        }
-        if let Some(slot) = self.temp_mem.get_mut(index as usize) {
-            *slot = value;
-        }
+        self.write_temp_mem_absolute(self.argument_base.wrapping_add(offset), value);
     }
 
     fn write_temp_mem_absolute(&mut self, offset: i32, value: i32) {
