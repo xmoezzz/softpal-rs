@@ -626,7 +626,9 @@ fn high_frequency_pal_extcalls_are_stack_safe() {
     let entry_pc = 12u32;
     let mut body = Vec::new();
 
-    // btn_get_push(): no input should mean no selected/pushed title button.
+    // btn_get_push(group=0): no input should mean no selected/pushed title button.
+    body.extend_from_slice(&opcode(31));
+    body.extend_from_slice(&word(imm(0)));
     body.extend_from_slice(&opcode(23));
     body.extend_from_slice(&word(ext_raw(8, 17)));
     body.extend_from_slice(&word(dst_slot(0)));
@@ -640,7 +642,10 @@ fn high_frequency_pal_extcalls_are_stack_safe() {
     body.extend_from_slice(&word(ext_raw(8, 21)));
     body.extend_from_slice(&word(dst_slot(1)));
 
-    // btn_set_hit(group=0, index=11)
+    // btn_set_hit(group=0, index=11) leaves the destination untouched.
+    body.extend_from_slice(&opcode(1));
+    body.extend_from_slice(&word(var(2)));
+    body.extend_from_slice(&word(imm(77)));
     for value in [11, 0] {
         body.extend_from_slice(&opcode(31));
         body.extend_from_slice(&word(imm(value)));
@@ -689,7 +694,8 @@ fn high_frequency_pal_extcalls_are_stack_safe() {
         .expect("high-frequency PAL extcalls should run");
 
     assert_eq!(runtime.vars()[0], 0);
-    for index in 1..=3 {
+    assert_eq!(runtime.vars()[2], 77);
+    for index in [1, 3] {
         assert_eq!(
             runtime.vars()[index],
             1,
