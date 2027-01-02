@@ -1,6 +1,7 @@
 #include "../../common/console.h"
 #include "../../common/audit.h"
 #include "scene_gpu.h"
+#include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +20,39 @@ long getrandom(void *buffer, size_t length, unsigned int flags) {
 long sysconf(int name) {
   (void)name;
   return 4096;
+}
+
+/* libnx does not implement pthread_detach, so the stack and the handle of a
+ * detached thread (a dropped JoinHandle in Rust) are never freed. Keep these
+ * threads in a list; each call frees those that have ended. */
+struct __pthread_t; /* starts with libnx's Thread */
+void* __syscall_thread_join(struct __pthread_t* thread);
+int __syscall_thread_detach(struct __pthread_t* thread);
+int __syscall_thread_detach(struct __pthread_t* thread) {
+  typedef struct Detached {
+    struct __pthread_t* thread;
+    struct Detached* next;
+  } Detached;
+  static Detached* list;
+  static Mutex lock;
+  Detached* const added = malloc(sizeof(*added));
+  if (added == NULL) return ENOMEM;
+  added->thread = thread;
+  mutexLock(&lock);
+  added->next = list;
+  list = added;
+  for (Detached** at = &list; *at != NULL;) {
+    Detached* const item = *at;
+    if (R_FAILED(waitSingleHandle(((Thread*)item->thread)->handle, 0))) {
+      at = &item->next;
+      continue;
+    }
+    *at = item->next;
+    __syscall_thread_join(item->thread);
+    free(item);
+  }
+  mutexUnlock(&lock);
+  return 0;
 }
 
 /* Several queued blocks. With only one, nothing is queued while the next
@@ -41,7 +75,7 @@ static void audio_loop(void *unused) {
   while (queued && atomic_load(&audio_running)) {
     AudioOutBuffer *released = NULL;
     u32 count = 0;
-    if (R_FAILED(audoutWaitPlayFinish(&released, &count, 1000000000ull)))
+    if (R_FAILED(audoutWaitPlayFinish(&released, &count, UINT64_MAX)))
       break;
     while (released) {
       sena_audio_render_i16(audio_sink, released->buffer, AUDIO_FRAMES);
