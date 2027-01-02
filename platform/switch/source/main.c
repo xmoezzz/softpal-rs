@@ -10,7 +10,6 @@
 
 static atomic_bool audio_running;
 static void *audio_sink;
-static int16_t pcm[2048] __attribute__((aligned(4096)));
 
 /* Rust newlib std uses these hooks on Horizon. */
 long getrandom(void *buffer, size_t length, unsigned int flags) {
@@ -56,15 +55,36 @@ int __syscall_thread_detach(struct __pthread_t* thread) {
   return 0;
 }
 
+/* Several queued blocks. With only one, nothing is queued while the next
+ * block renders, and the output runs dry at every block end. */
+enum { AUDIO_BLOCKS = 4, AUDIO_FRAMES = 1024 };
+static int16_t pcm[AUDIO_BLOCKS][2048] __attribute__((aligned(4096)));
+
 static void audio_loop(void *unused) {
   (void)unused;
-  AudioOutBuffer buffer = {
-      .buffer = pcm, .buffer_size = sizeof(pcm), .data_size = 512 * 4};
-  while (atomic_load(&audio_running)) {
-    sena_audio_render_i16(audio_sink, pcm, 512);
+  static AudioOutBuffer blocks[AUDIO_BLOCKS];
+  unsigned queued = 0;
+  for (int i = 0; i < AUDIO_BLOCKS; ++i) {
+    blocks[i] = (AudioOutBuffer){.buffer = pcm[i],
+                                 .buffer_size = sizeof(pcm[i]),
+                                 .data_size = AUDIO_FRAMES * 4};
+    sena_audio_render_i16(audio_sink, pcm[i], AUDIO_FRAMES);
+    if (R_SUCCEEDED(audoutAppendAudioOutBuffer(&blocks[i])))
+      ++queued;
+  }
+  while (queued && atomic_load(&audio_running)) {
     AudioOutBuffer *released = NULL;
-    if (R_FAILED(audoutPlayBuffer(&buffer, &released)))
+    u32 count = 0;
+    if (R_FAILED(audoutWaitPlayFinish(&released, &count, UINT64_MAX)))
       break;
+    while (released) {
+      sena_audio_render_i16(audio_sink, released->buffer, AUDIO_FRAMES);
+      if (R_FAILED(audoutAppendAudioOutBuffer(released)))
+        --queued;
+      released = NULL;
+      if (R_FAILED(audoutGetReleasedAudioOutBuffer(&released, &count)))
+        break;
+    }
   }
   atomic_store(&audio_running, false);
 }
@@ -130,7 +150,7 @@ int main(int argc, char **argv) {
   if (audio_started) {
     atomic_store(&audio_running, true);
     thread_created = R_SUCCEEDED(threadCreate(&audio_thread, audio_loop, NULL,
-                                              NULL, 128 * 1024, 0x2c, -2));
+                                              NULL, 128 * 1024, 0x20, 1));
     thread_started = thread_created && R_SUCCEEDED(threadStart(&audio_thread));
   }
   SenaCursor cursor = {.x = 640, .y = 360};
